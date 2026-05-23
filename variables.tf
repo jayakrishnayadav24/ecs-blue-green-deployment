@@ -53,6 +53,12 @@ variable "test_listener_allowed_cidrs" {
   type        = list(string)
 }
 
+variable "canary_source_ips" {
+  description = "Source IPs that see the new version during canary on production port (CIDR format)"
+  type        = list(string)
+  default     = []
+}
+
 variable "enable_https" {
   description = "Enable HTTPS listener with ACM certificate"
   type        = bool
@@ -105,6 +111,9 @@ variable "services" {
   description = "Map of services to deploy with blue-green strategy"
   type = map(object({
     active_color               = string       # "blue" or "green" - which color serves production
+    enable_canary              = bool         # Step 1: spin up green service (no traffic yet)
+    activate_canary            = bool         # Step 2: route your IPs to green (only after green is healthy)
+    promote_to_all             = bool         # Step 3: ALL users see green, blue scales to 0
     listener_rule_priority     = number       # ALB listener rule priority (lower = higher priority)
     path_patterns              = list(string) # URL paths to route to this service
     host_headers               = list(string) # Host headers for routing (e.g., ["nginx.example.com"])

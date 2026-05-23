@@ -2,11 +2,36 @@
 # Blue-Green ECS Service Module
 # Creates blue & green target groups, task definitions, services
 # and ALB listener rules for traffic switching
+#
+# FLOW:
+# 1. Normal: only active_color service runs (green = 0 tasks)
+# 2. Canary: green spins up, your IPs see green on prod port
+# 3. Promote: all traffic → green, blue scales to 0
 # ============================================================
 
 locals {
   blue_name  = "${var.project_name}-${var.service_name}-blue"
   green_name = "${var.project_name}-${var.service_name}-green"
+
+  # Compute desired counts based on deployment state:
+  #
+  # enable_canary=false, promote_to_all=false → Blue runs, Green = 0
+  # enable_canary=true,  activate_canary=false → Blue runs, Green spins up (but no traffic yet)
+  # enable_canary=true,  activate_canary=true  → Blue runs, Green runs, your IPs → Green
+  # promote_to_all=true                        → Green runs, Blue = 0, all traffic → Green
+
+  blue_count  = var.promote_to_all ? 0 : var.desired_count_blue
+  green_count = (var.enable_canary || var.promote_to_all) ? var.desired_count_green : 0
+
+  # Determine which TG serves production traffic
+  production_tg_arn = var.promote_to_all ? (
+    var.active_color == "blue" ? aws_lb_target_group.green.arn : aws_lb_target_group.blue.arn
+  ) : (
+    var.active_color == "blue" ? aws_lb_target_group.blue.arn : aws_lb_target_group.green.arn
+  )
+
+  # The new/inactive color TG (for canary and test)
+  new_version_tg_arn = var.active_color == "blue" ? aws_lb_target_group.green.arn : aws_lb_target_group.blue.arn
 }
 
 # ============================================================
@@ -67,17 +92,25 @@ resource "aws_lb_target_group" "green" {
 # ALB LISTENER RULES
 # ============================================================
 
-# Production rule - routes to active color
-resource "aws_lb_listener_rule" "production" {
+# --- Canary Rule (higher priority) ---
+# Only created when activate_canary=true AND promote_to_all=false
+# This should only be set AFTER green tasks are healthy
+resource "aws_lb_listener_rule" "canary" {
+  count        = var.activate_canary && !var.promote_to_all ? 1 : 0
   listener_arn = var.production_listener_arn
-  priority     = var.listener_rule_priority
+  priority     = var.listener_rule_priority - 1
 
   action {
     type             = "forward"
-    target_group_arn = var.active_color == "blue" ? aws_lb_target_group.blue.arn : aws_lb_target_group.green.arn
+    target_group_arn = local.new_version_tg_arn
   }
 
-  # Host-based routing (preferred if host_headers is set)
+  condition {
+    source_ip {
+      values = var.canary_source_ips
+    }
+  }
+
   dynamic "condition" {
     for_each = length(var.host_headers) > 0 ? [1] : []
     content {
@@ -87,7 +120,6 @@ resource "aws_lb_listener_rule" "production" {
     }
   }
 
-  # Path-based routing (fallback if no host_headers)
   dynamic "condition" {
     for_each = length(var.host_headers) == 0 && length(var.path_patterns) > 0 ? [1] : []
     content {
@@ -98,18 +130,16 @@ resource "aws_lb_listener_rule" "production" {
   }
 }
 
-# Test rule - routes to INACTIVE color (so you can test new version)
-resource "aws_lb_listener_rule" "test" {
-  count        = var.enable_test_listener ? 1 : 0
-  listener_arn = var.test_listener_arn
+# --- Production Rule (default for all users) ---
+resource "aws_lb_listener_rule" "production" {
+  listener_arn = var.production_listener_arn
   priority     = var.listener_rule_priority
 
   action {
     type             = "forward"
-    target_group_arn = var.active_color == "blue" ? aws_lb_target_group.green.arn : aws_lb_target_group.blue.arn
+    target_group_arn = local.production_tg_arn
   }
 
-  # Host-based routing (preferred if host_headers is set)
   dynamic "condition" {
     for_each = length(var.host_headers) > 0 ? [1] : []
     content {
@@ -119,7 +149,36 @@ resource "aws_lb_listener_rule" "test" {
     }
   }
 
-  # Path-based routing (fallback if no host_headers)
+  dynamic "condition" {
+    for_each = length(var.host_headers) == 0 && length(var.path_patterns) > 0 ? [1] : []
+    content {
+      path_pattern {
+        values = var.path_patterns
+      }
+    }
+  }
+}
+
+# --- Test Listener Rule (port 8080, your IP only via SG) ---
+resource "aws_lb_listener_rule" "test" {
+  count        = var.enable_test_listener ? 1 : 0
+  listener_arn = var.test_listener_arn
+  priority     = var.listener_rule_priority
+
+  action {
+    type             = "forward"
+    target_group_arn = local.new_version_tg_arn
+  }
+
+  dynamic "condition" {
+    for_each = length(var.host_headers) > 0 ? [1] : []
+    content {
+      host_header {
+        values = var.host_headers
+      }
+    }
+  }
+
   dynamic "condition" {
     for_each = length(var.host_headers) == 0 && length(var.path_patterns) > 0 ? [1] : []
     content {
@@ -252,7 +311,7 @@ resource "aws_ecs_service" "blue" {
   name            = local.blue_name
   cluster         = var.cluster_id
   task_definition = aws_ecs_task_definition.blue.arn
-  desired_count   = var.desired_count_blue
+  desired_count   = local.blue_count
   launch_type     = "FARGATE"
 
   network_configuration {
@@ -270,10 +329,10 @@ resource "aws_ecs_service" "blue" {
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
 
-  # Ensure target group is attached to ALB via listener rule before creating service
   depends_on = [
     aws_lb_listener_rule.production,
-    aws_lb_listener_rule.test
+    aws_lb_listener_rule.test,
+    aws_lb_listener_rule.canary
   ]
 
   tags = merge(var.tags, {
@@ -281,17 +340,13 @@ resource "aws_ecs_service" "blue" {
     Color   = "blue"
     Service = var.service_name
   })
-
-  lifecycle {
-    ignore_changes = [desired_count]
-  }
 }
 
 resource "aws_ecs_service" "green" {
   name            = local.green_name
   cluster         = var.cluster_id
   task_definition = aws_ecs_task_definition.green.arn
-  desired_count   = var.desired_count_green
+  desired_count   = local.green_count
   launch_type     = "FARGATE"
 
   network_configuration {
@@ -309,10 +364,10 @@ resource "aws_ecs_service" "green" {
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
 
-  # Ensure target group is attached to ALB via listener rule before creating service
   depends_on = [
     aws_lb_listener_rule.production,
-    aws_lb_listener_rule.test
+    aws_lb_listener_rule.test,
+    aws_lb_listener_rule.canary
   ]
 
   tags = merge(var.tags, {
@@ -320,8 +375,4 @@ resource "aws_ecs_service" "green" {
     Color   = "green"
     Service = var.service_name
   })
-
-  lifecycle {
-    ignore_changes = [desired_count]
-  }
 }

@@ -96,6 +96,10 @@ module "services" {
 
   # Service-specific config from tfvars
   active_color               = each.value.active_color
+  enable_canary              = each.value.enable_canary
+  activate_canary            = each.value.activate_canary
+  canary_source_ips          = var.canary_source_ips
+  promote_to_all             = each.value.promote_to_all
   listener_rule_priority     = each.value.listener_rule_priority
   path_patterns              = each.value.path_patterns
   host_headers               = each.value.host_headers

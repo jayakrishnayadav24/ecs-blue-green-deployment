@@ -154,6 +154,30 @@ variable "log_retention_days" {
   default     = 7
 }
 
+variable "enable_canary" {
+  description = "Step 1: Spin up the green (new) service. Does NOT route traffic yet."
+  type        = bool
+  default     = false
+}
+
+variable "canary_source_ips" {
+  description = "Source IPs that will see the new version during canary (CIDR format)"
+  type        = list(string)
+  default     = []
+}
+
+variable "activate_canary" {
+  description = "Step 2: Route canary IPs to green. Only set true AFTER green is healthy (tasks running)."
+  type        = bool
+  default     = false
+}
+
+variable "promote_to_all" {
+  description = "Step 3: Route ALL traffic to green, scale down blue."
+  type        = bool
+  default     = false
+}
+
 variable "tags" {
   type    = map(string)
   default = {}

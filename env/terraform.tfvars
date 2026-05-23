@@ -25,18 +25,23 @@ acm_certificate_arn = "arn:aws:acm:us-east-1:863570158116:certificate/abd4cdd8-6
 enable_test_listener = true
 test_listener_port   = 8080
 
-# Company/own IPs that can access test listener (port 8080) to test new version
+# Company/own IPs - used for test listener (port 8080) AND canary on production port
 test_listener_allowed_cidrs = [
-  "160.30.39.198/32",
-  "135.235.186.234/32"
+  "205.254.168.154/32"
+]
+
+# Canary IPs - these IPs see the NEW version on production port
+# when activate_canary = true for a service
+canary_source_ips = [
+  "205.254.168.154/32"
 ]
 
 # ============================================================
-# Route53 Configuration
+# Route53 (disabled - manage DNS manually)
 # ============================================================
 
-enable_route53 = true
-hosted_zone_id = "REPLACE_WITH_YOUR_HOSTED_ZONE_ID"  # Run: aws route53 list-hosted-zones --profile own --query 'HostedZones[?Name==`jayakrishnayadav.cloud.`].Id' --output text
+enable_route53 = false
+hosted_zone_id = ""
 domain_name    = "jayakrishnayadav.cloud"
 
 # ============================================================
@@ -46,18 +51,31 @@ domain_name    = "jayakrishnayadav.cloud"
 container_insights = false
 
 # ============================================================
-# SERVICES - Blue-Green Deployment Configuration
+# SERVICES - Blue-Green + Canary Deployment
 #
-# ROUTING: Each service uses host_headers for routing:
-#   nginx.jayakrishnayadav.cloud → nginx service
-#   apache.jayakrishnayadav.cloud → apache service
-#   app.jayakrishnayadav.cloud → custom-app service
+# ZERO DOWNTIME DEPLOYMENT WORKFLOW:
+# ─────────────────────────────────────────────────────────────
+# Step 1: Normal state (only blue running)
+#   enable_canary=false, activate_canary=false, promote_to_all=false
+#   → Blue runs, Green = 0 tasks. Everyone sees BLUE.
 #
-# DEPLOYMENT WORKFLOW:
-# 1. Deploy with active_color = "blue" (default)
-# 2. Test new version: http://nginx.jayakrishnayadav.cloud:8080 (your IP only)
-# 3. Change active_color = "green" → terraform apply (instant switch, zero downtime)
-# 4. To rollback: change active_color = "blue" → terraform apply
+# Step 2: Spin up green (enable_canary=true) → terraform apply
+#   → Green tasks start. NO traffic routed to green yet.
+#   → Everyone still sees BLUE (no downtime).
+#   → Wait for green to be healthy (check ECS console or target group health).
+#
+# Step 3: Route your IPs to green (activate_canary=true) → terraform apply
+#   → Your IPs now see GREEN on production port.
+#   → Everyone else still sees BLUE.
+#   → Test the new version from your IP.
+#
+# Step 4: Promote to all (promote_to_all=true) → terraform apply
+#   → ALL traffic goes to GREEN. Blue scales to 0.
+#   → Zero downtime - green was already healthy.
+#
+# Rollback: Set promote_to_all=false, activate_canary=false, enable_canary=false
+#   → Traffic goes back to BLUE, green scales to 0.
+# ─────────────────────────────────────────────────────────────
 # ============================================================
 
 services = {
@@ -67,6 +85,9 @@ services = {
   # ─────────────────────────────────────────────────────────
   "nginx" = {
     active_color           = "blue"
+    enable_canary          = true  # Step 2: set true to spin up green
+    activate_canary        = true   # Step 3: set true AFTER green is healthy
+    promote_to_all         = true   # Step 4: set true to switch all traffic
     listener_rule_priority = 100
     host_headers           = ["nginx.jayakrishnayadav.cloud"]
     path_patterns          = []
@@ -96,6 +117,9 @@ services = {
   # ─────────────────────────────────────────────────────────
   "apache" = {
     active_color           = "blue"
+    enable_canary          = true   # Step 2: set true to spin up green
+    activate_canary        = true   # Step 3: set true AFTER green is healthy
+    promote_to_all         = true   # Step 4: set true to switch all traffic
     listener_rule_priority = 200
     host_headers           = ["apache.jayakrishnayadav.cloud"]
     path_patterns          = []
@@ -125,6 +149,9 @@ services = {
   # ─────────────────────────────────────────────────────────
   "custom-app" = {
     active_color           = "blue"
+    enable_canary          = false   # Step 2: set true to spin up green
+    activate_canary        = false   # Step 3: set true AFTER green is healthy
+    promote_to_all         = false   # Step 4: set true to switch all traffic
     listener_rule_priority = 300
     host_headers           = ["app.jayakrishnayadav.cloud"]
     path_patterns          = []
